@@ -11,7 +11,11 @@
 // 参考内置 dsh-client-ui-settings-subagent 的模型多选卡。
 (function () {
   var SETTINGS_NS = "subagent-model-pool";
-  var STRATEGIES = ["fewest-active", "least-recently-used", "strict-priority"];
+  // 新策略只追加在末尾，不改动存量项的相对顺序（下拉顺序是存量 UI 行为）。
+  var STRATEGIES = ["fewest-active", "least-recently-used", "strict-priority", "tier-balanced"];
+  // 后端 Config 的默认策略（index.js 的 strategy.default）。策略字段为空时
+  // 下拉要显示真正生效的值，不能拿 STRATEGIES[0] 顶替。
+  var DEFAULT_STRATEGY = "fewest-active";
   var DEFAULT_MAX_CONCURRENT = 3;
 
   window.__ModuleLoader__.load({
@@ -113,11 +117,17 @@
             limit = DEFAULT_MAX_CONCURRENT;
           }
           var weight = entry.weight;
+          // 同级组：0 = 独占一组（默认，老配置零迁移）；正数同值互为同级。
+          // 与服务端 schema 的 z.number().min(0).step(1) 保持同一套归一规则。
+          var peerGroup = entry.peerGroup;
           out.push({
             provider: entry.provider,
             model: entry.model,
             maxConcurrent: limit,
-            weight: typeof weight === "number" && Number.isInteger(weight) && weight >= 1 ? weight : 1
+            weight: typeof weight === "number" && Number.isInteger(weight) && weight >= 1 ? weight : 1,
+            peerGroup: typeof peerGroup === "number" && Number.isInteger(peerGroup) && peerGroup >= 0
+              ? peerGroup
+              : 0
           });
         }
         return out;
@@ -150,7 +160,11 @@
               name: model.name || model.id,
               selected: stored[key] !== undefined,
               maxConcurrent: stored[key] ? stored[key].maxConcurrent : DEFAULT_MAX_CONCURRENT,
-              weight: stored[key] && stored[key].weight ? stored[key].weight : 1
+              weight: stored[key] && stored[key].weight ? stored[key].weight : 1,
+              // 同级组：已配置则沿用，未配置/未选则 0（独占一组）。
+              peerGroup: stored[key] && typeof stored[key].peerGroup === "number"
+                ? stored[key].peerGroup
+                : 0
             });
           }
           if (rows.length > 0) out.push({ id: group.id, name: group.name || group.id, rows: rows });
@@ -169,7 +183,8 @@
             selected: true,
             stale: true,
             maxConcurrent: pool.maxConcurrent,
-            weight: pool.weight ? pool.weight : 1
+            weight: pool.weight ? pool.weight : 1,
+            peerGroup: typeof pool.peerGroup === "number" ? pool.peerGroup : 0
           });
         }
         if (orphans.length > 0) out.push({ id: "\u0000stale", name: "已不在模型目录中", rows: orphans });
@@ -225,6 +240,7 @@
           if (current[i].model !== desired[i].model) return true;
           if (current[i].maxConcurrent !== desired[i].maxConcurrent) return true;
           if (current[i].weight !== desired[i].weight) return true;
+          if (current[i].peerGroup !== desired[i].peerGroup) return true;
         }
         return false;
       };
@@ -298,7 +314,8 @@
           this.draft = this.currentPools().map(function (item) {
             return {
               provider: item.provider, model: item.model,
-              maxConcurrent: item.maxConcurrent, weight: item.weight
+              maxConcurrent: item.maxConcurrent, weight: item.weight,
+              peerGroup: item.peerGroup
             };
           });
         }
@@ -321,7 +338,7 @@
         var route = parsePoolKey(key);
         draft.push({
           provider: route.provider, model: route.model,
-          maxConcurrent: DEFAULT_MAX_CONCURRENT, weight: 1
+          maxConcurrent: DEFAULT_MAX_CONCURRENT, weight: 1, peerGroup: 0
         });
         this.failed = false;
         this.store.set(this.projection());
@@ -351,6 +368,27 @@
           var n = Number(value);
           if (!Number.isInteger(n) || n < 1) return;
           draft[i].weight = n;
+          this.failed = false;
+          this.store.set(this.projection());
+          return;
+        }
+      };
+
+      /**
+       * 改某个候选的同级组。
+       *
+       * 合法值是 ≥0 的整数；空输入不落库——否则用户清空输入框会立刻变成 0
+       * 并回填「0」，没法把旧值删掉重输。0 与「独占一组」同义。
+       */
+      ModelPoolController.prototype.setPeerGroup = function (key, value) {
+        if (this.saving) return;
+        if (String(value).trim() === "") return;
+        var draft = this.beginDraft();
+        for (var i = 0; i < draft.length; i++) {
+          if (poolKey(draft[i].provider, draft[i].model) !== key) continue;
+          var n = Number(value);
+          if (!Number.isInteger(n) || n < 0) return;
+          draft[i].peerGroup = n;
           this.failed = false;
           this.store.set(this.projection());
           return;
@@ -404,7 +442,8 @@
             value: self.desiredPools().map(function (item) {
               return {
                 provider: item.provider, model: item.model,
-                maxConcurrent: item.maxConcurrent, weight: item.weight
+                maxConcurrent: item.maxConcurrent, weight: item.weight,
+                peerGroup: item.peerGroup
               };
             })
           }])).then(function () { return true; }, function () { return false; });
@@ -440,6 +479,7 @@
           toggleRow: function (key) { self.toggleRow(key); },
           setLimit: function (key, value) { self.setLimit(key, value); },
           setWeight: function (key, value) { self.setWeight(key, value); },
+          setPeerGroup: function (key, value) { self.setPeerGroup(key, value); },
           retryCatalog: function () { self.catalogStatus = "idle"; self.loadCatalog(); },
           save: function () { self.save(); },
           discard: function () { self.discard(); }
@@ -453,16 +493,37 @@
 
       // 存储值是英文枚举（写进 cordis.patch.yml，后端 STRATEGIES 匹配），
       // 界面显示中文；下拉项里保留英文键名便于与 YAML 对照。
+      // 注意：LABELS 与 DESC 是两个独立对象，新策略必须两处都加，
+      // 漏一处设置页会出现「有名字没说明」或「有说明没名字」的空白。
       var STRATEGY_LABELS = {
         "fewest-active": "占用最少优先",
         "least-recently-used": "最久未用优先",
-        "strict-priority": "严格主备"
+        "strict-priority": "严格主备",
+        "tier-balanced": "同级均衡"
       };
       var STRATEGY_DESC = {
         "fewest-active": "按 占用÷权重 比值最小派发，稳态占用趋近权重比例",
         "least-recently-used": "挑最久未被占用的候选（权重不生效）",
-        "strict-priority": "权重即优先级：高者未占满绝不轮到低者"
+        "strict-priority": "权重即优先级：高者未占满绝不轮到低者",
+        "tier-balanced": "同级组相同的候选之间均衡分派，组间仍按优先级"
       };
+
+      /**
+       * 按策略决定两个输入框是否可编辑。
+       *
+       * 语义与主池的 `balanced` 相反：tier-balanced 要用 weight（组间优先级
+       * 靠它），但同级组字段只在 tier-balanced 下有意义。用一张判定表返回两个
+       * 布尔，避免在渲染处散落「两个独立布尔拼四种组合」——那种写法加策略就漏。
+       * 子池没有 `balanced` 策略，保留该分支是为了与主池共用同一套规则。
+       * @param {string} strategy - 当前策略值。
+       * @returns {{weight: boolean, peerGroup: boolean}} 两列是否可编辑。
+       */
+      function inputEditability(strategy) {
+        return {
+          weight: strategy !== "balanced",
+          peerGroup: strategy === "tier-balanced"
+        };
+      }
 
       /**
        * 分配策略下拉。
@@ -476,7 +537,7 @@
         var open = openState[0];
         var setOpen = openState[1];
         var field = props.field || {};
-        var current = typeof field.text === "string" && field.text !== "" ? field.text : STRATEGIES[0];
+        var current = typeof field.text === "string" && field.text !== "" ? field.text : DEFAULT_STRATEGY;
         return jsxs("div", {
           className: "smp-strategy",
           children: [
@@ -537,7 +598,7 @@
                   : null
               ]
             }),
-            jsx("p", { className: "smp-hint", children: "fewest-active：挑当前占用数最少的候选；least-recently-used：挑最久未被占用的候选。" })
+            jsx("p", { className: "smp-hint", children: "fewest-active：挑当前占用数最少的候选；least-recently-used：挑最久未被占用的候选；tier-balanced：同级组内按累计指派次数均衡，组间按权重（组内取成员最大权重）。" })
           ]
         });
       }
@@ -545,6 +606,15 @@
       function ModelPoolSettings(props) {
         var state = props.useModelPool(function (snapshot) { return snapshot; });
         var disabled = !state.writable || state.saving;
+        // 当前策略以表单暂存值为准（选择即写入暂存），空值回落后端默认策略。
+        var currentStrategy = state.strategy && typeof state.strategy.text === "string"
+          && state.strategy.text !== "" ? state.strategy.text : DEFAULT_STRATEGY;
+        var editable = inputEditability(currentStrategy);
+        // 置灰提示按策略分开：tier-balanced 下说明它怎么分，其它策略下说明
+        // 这个字段当前不参与分配——避免用户以为填了却没生效。
+        var peerGroupHint = currentStrategy === "tier-balanced"
+          ? "同级组相同的候选之间均衡分派，组间仍按优先级"
+          : "仅同级均衡策略使用同级组";
 
         var listChildren = [];
         if (state.catalogStatus === "loading") {
@@ -591,7 +661,7 @@
                   row.selected
                     ? jsxs("label", {
                       className: "smp-limit",
-                      title: "占用最少策略下=期望占用占比；严格主备下=优先级（大者优先）",
+                      title: "权重：占用最少策略下=期望占用占比，同级均衡/严格主备下=优先级（大者优先）；同级组：仅同级均衡策略生效",
                       children: [
                         jsx("span", { children: "权重" }),
                         jsx("input", {
@@ -600,10 +670,26 @@
                           min: 1,
                           step: 1,
                           value: String(row.weight),
-                          disabled: disabled,
+                          // balanced 不用 weight；tier-balanced 反而要靠它排组间优先级。
+                          disabled: disabled || !editable.weight,
                           "data-smp-weight": row.key,
                           onChange: function (key) {
                             return function (event) { props.setWeight(key, event.currentTarget.value); };
+                          }(row.key)
+                        }),
+                        jsx("span", { title: peerGroupHint, children: "同级组" }),
+                        jsx("input", {
+                          className: "smp-num",
+                          type: "number",
+                          min: 0,
+                          step: 1,
+                          value: String(row.peerGroup),
+                          // 同级组只在 tier-balanced 下参与分配，其它策略置灰。
+                          disabled: disabled || !editable.peerGroup,
+                          title: peerGroupHint,
+                          "data-smp-peer-group": row.key,
+                          onChange: function (key) {
+                            return function (event) { props.setPeerGroup(key, event.currentTarget.value); };
                           }(row.key)
                         }),
                         jsx("span", { children: "并发上限" }),
@@ -660,7 +746,7 @@
               jsx("span", { className: "smp-label", children: "候选模型" }),
               jsx("p", {
                 className: "smp-hint",
-                children: "勾选即加入池。权重默认 1：占用最少策略下=期望占用占比，严格主备下=优先级（大者优先）。并发上限=可同时被几个子代理占用，默认 " + DEFAULT_MAX_CONCURRENT + "。全部占满时回退父会话路由。"
+                children: "勾选即加入池。权重默认 1：占用最少策略下=期望占用占比，同级均衡/严格主备下=优先级（大者优先）。同级组默认 0（独占一组），仅同级均衡策略生效：同组内按累计指派次数轮转，组间仍按权重。并发上限=可同时被几个子代理占用，默认 " + DEFAULT_MAX_CONCURRENT + "。全部占满时回退父会话路由。"
               }),
               jsx("div", { className: "smp-pool", "data-smp-pool": true, children: listChildren }),
               jsx("p", { className: "smp-summary", children: state.summary }),
@@ -1784,12 +1870,16 @@
       exports.__test = {
         SETTINGS_NS: SETTINGS_NS,
         STRATEGIES: STRATEGIES,
+        STRATEGY_LABELS: STRATEGY_LABELS,
+        STRATEGY_DESC: STRATEGY_DESC,
+        DEFAULT_STRATEGY: DEFAULT_STRATEGY,
         DEFAULT_MAX_CONCURRENT: DEFAULT_MAX_CONCURRENT,
         PANEL_ID: PANEL_ID,
         STATS_ROUTE: STATS_ROUTE,
         MODES: MODES,
         normalizePools: normalizePools,
         buildGroups: buildGroups,
+        inputEditability: inputEditability,
         poolKey: poolKey,
         measureOf: measureOf,
         rankRoutes: rankRoutes,

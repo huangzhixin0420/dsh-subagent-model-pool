@@ -63,6 +63,23 @@ test("maxConcurrent 非整数被拒", () => {
   );
 });
 
+test("peerGroup 只接受非负整数", () => {
+  // 顶层 .volatile() 让 Config.validate() 的 value 恒为 {}（见 index.js 注释），
+  // 所以这里只验接受/拒绝；默认值 0 由 ModelPool 的构造测试覆盖。
+  assert.equal(validate({ pools: [{ provider: "c2a", model: "x" }] }).issues, undefined);
+  assert.equal(
+    validate({ pools: [{ provider: "c2a", model: "x", peerGroup: 2 }] }).issues,
+    undefined,
+  );
+  for (const bad of [-1, 1.5, Number.NaN]) {
+    assert.notEqual(
+      validate({ pools: [{ provider: "c2a", model: "x", peerGroup: bad }] }).issues,
+      undefined,
+      `peerGroup=${String(bad)} 应被拒`,
+    );
+  }
+});
+
 // ---- apply 的兜底行为 ----
 
 /** 造一个最小 ctx 桩，记录注册的监听。 */

@@ -42,8 +42,8 @@ test("normalizePools 保留合法项", () => {
     { provider: "c2a", model: "free", maxConcurrent: 5 },
   ]);
   assert.deepEqual(out, [
-    { provider: "c2a", model: "subagent", maxConcurrent: 3, weight: 1 },
-    { provider: "c2a", model: "free", maxConcurrent: 5, weight: 1 },
+    { provider: "c2a", model: "subagent", maxConcurrent: 3, weight: 1, peerGroup: 0 },
+    { provider: "c2a", model: "free", maxConcurrent: 5, weight: 1, peerGroup: 0 },
   ]);
 });
 
@@ -171,4 +171,59 @@ test("poolKey 的键能被 buildGroups 正确回填选中态", () => {
   const ds = groups.find((g) => g.id === "deepseek-official");
   assert.equal(ds.rows[0].key, poolKey("deepseek-official", "chat"));
   assert.equal(ds.rows[0].selected, true);
+});
+
+// ---- tier-balanced 设置页 ----
+
+test("STRATEGIES 保持设置页存量顺序，tier-balanced 追加在末尾", () => {
+  const { STRATEGIES } = loadTestExports();
+  // 设置页下拉的存量顺序是 fewest-active → least-recently-used → strict-priority，
+  // 与 lib/strategy.js 的 STRATEGIES 本来就不同序（前者是 UI 顺序，后者是白名单）。
+  // 新策略只允许追加，不许重排存量项——重排会让老用户的下拉顺序突变。
+  assert.deepEqual(
+    STRATEGIES,
+    ["fewest-active", "least-recently-used", "strict-priority", "tier-balanced"],
+  );
+});
+
+test("STRATEGY_LABELS 与 STRATEGY_DESC 两处都有 tier-balanced", () => {
+  const { STRATEGY_LABELS, STRATEGY_DESC } = loadTestExports();
+  // 两个对象独立维护，漏一处设置页就会出现「有名字没说明」的空白。
+  assert.equal(STRATEGY_LABELS["tier-balanced"], "同级均衡");
+  assert.equal(STRATEGY_DESC["tier-balanced"], "同级组相同的候选之间均衡分派，组间仍按优先级");
+});
+
+test("inputEditability 按策略分别判（设计稿 6.1 表格）", () => {
+  const { inputEditability } = loadTestExports();
+  assert.deepEqual(inputEditability("strict-priority"), { weight: true, peerGroup: false });
+  assert.deepEqual(inputEditability("balanced"), { weight: false, peerGroup: false });
+  assert.deepEqual(inputEditability("tier-balanced"), { weight: true, peerGroup: true });
+  // 子池存量策略：weight 保持可编辑（不动存量行为），同级组只在 tier-balanced 下可用。
+  assert.deepEqual(inputEditability("fewest-active"), { weight: true, peerGroup: false });
+  assert.deepEqual(inputEditability("least-recently-used"), { weight: true, peerGroup: false });
+});
+
+test("normalizePools 保留合法 peerGroup，非法回落 0", () => {
+  const { normalizePools } = loadTestExports();
+  const out = normalizePools([
+    { provider: "p", model: "a", peerGroup: 3 },
+    { provider: "p", model: "b", peerGroup: -1 },
+    { provider: "p", model: "c", peerGroup: 1.5 },
+    { provider: "p", model: "d", peerGroup: "2" },
+  ]);
+  assert.deepEqual(out.map((entry) => entry.peerGroup), [3, 0, 0, 0]);
+});
+
+test("buildGroups 行携带 peerGroup（默认 0 / 已配置值 / 下线候选）", () => {
+  const { buildGroups } = loadTestExports();
+  const groups = buildGroups(catalog, [
+    { provider: "c2a", model: "free", maxConcurrent: 4, weight: 2, peerGroup: 5 },
+    { provider: "c2a", model: "retired", maxConcurrent: 2, peerGroup: 6 },
+  ]);
+  const free = groups[0].rows.find((row) => row.model === "free");
+  const other = groups[0].rows.find((row) => row.model === "subagent");
+  const stale = groups.find((group) => group.name === "已不在模型目录中").rows[0];
+  assert.equal(free.peerGroup, 5);
+  assert.equal(other.peerGroup, 0);
+  assert.equal(stale.peerGroup, 6);
 });

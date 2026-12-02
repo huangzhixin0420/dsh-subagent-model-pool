@@ -82,6 +82,9 @@ const PoolEntry = z.object({
   model: z.string().min(1).required(),
   maxConcurrent: z.number().min(1).step(1).default(DEFAULT_MAX_CONCURRENT),
   weight: z.number().min(1).step(1).default(1),
+  // 同级组：0 = 独占一组（默认，老配置零迁移）；正数同值互为同级。
+  // z.number().min(0).step(1) 保证非负整数，tier-balanced 只认这种值。
+  peerGroup: z.number().min(0).step(1).default(0),
 });
 
 // 顶层 .volatile() 是设置页可见性的开关：dsh-settings 的 describe() 用
@@ -123,6 +126,8 @@ function buildPool(config) {
   const pools = Array.isArray(config?.pools) ? config.pools : [];
   if (config?.enabled === false || pools.length === 0) return undefined;
   const strategy = STRATEGIES.includes(config?.strategy) ? config.strategy : "fewest-active";
+  // pools 原样交给 ModelPool：weight / maxConcurrent / peerGroup 都由构造函数
+  // 统一归一，避免在这里再抄一份字段列表、漏掉新字段。
   return new ModelPool(pools, strategy);
 }
 
@@ -138,7 +143,16 @@ function signatureOf(config) {
   return JSON.stringify([
     config?.enabled !== false,
     config?.strategy,
-    pools.map((item) => [item?.provider, item?.model, item?.weight, item?.maxConcurrent]),
+    // peerGroup 必须进指纹：只改同级组时也要触发换池，否则新策略
+    // 要等到下次无关配置变更才生效（设置页保存后看起来「没反应」）。
+    pools.map((item) => [
+      item?.provider,
+      item?.model,
+      item?.weight,
+      item?.maxConcurrent,
+      // 归一成 0：老配置未写 peerGroup 与显式写 0 是同一语义，不该触发换池。
+      item?.peerGroup ?? 0,
+    ]),
   ]);
 }
 

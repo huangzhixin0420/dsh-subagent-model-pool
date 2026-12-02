@@ -28,7 +28,7 @@ v0.4.2 修了统计页的一个纵向挤压 bug：子代理记录变多时，会
   name: dsh-subagent-model-pool
   config:
     enabled: true
-    strategy: strict-priority    # 或 fewest-active / least-recently-used
+    strategy: strict-priority    # 或 fewest-active / least-recently-used / tier-balanced
     pools:
       - provider: c2a
         model: subagent
@@ -46,6 +46,7 @@ v0.4.2 修了统计页的一个纵向挤压 bug：子代理记录变多时，会
 | `strategy` | `fewest-active` | 见下方策略表 |
 | `pools[].provider` / `.model` | 必填 | 候选路由 |
 | `pools[].maxConcurrent` | `3` | 该模型同时可被几个子代理占用 |
+| `pools[].peerGroup` | `0` | 同级组：0 = 独占一组；相同正数的候选互为同级（只被 `tier-balanced` 使用） |
 
 策略在初始态（全员 `active=0`）按**配置数组顺序**做稳定 tiebreak，保证并发首次派发不打散。
 
@@ -158,9 +159,10 @@ launchctl kickstart -k gui/$(id -u)/com.leo.dsh-web
 | `fewest-active`（占用最少优先） | 期望占用占比 | 选「活跃占用 ÷ 权重」比值最小者；稳态占用趋近权重比例（8:2 → 80%:20%）。全为 1 时退化为旧行为 |
 | `least-recently-used`（最久未用优先） | 不生效 | 挑最近一次释放最早的候选 |
 | `strict-priority`（严格主备） | 优先级，从大到小 | 高权重候选未占满自己的 `maxConcurrent` 时绝不轮到低权重；占满即溢出到下一级，释放后新派发回到最高可用级。权重相同按配置数组序 |
+| `tier-balanced`（同级均衡） | 组间优先级（组权重=组内成员最大值） | `peerGroup` 相同的候选互为同级，组内按累计指派次数均衡轮转；组间仍按组权重降序，高优先级组满额才降级到下一组。`peerGroup` 全为 0 时与 `strict-priority` 序列完全一致 |
 
 「用完」的口径统一是**并发占满**（瞬时状态），与历史累计派发次数无关；已派到低优先级的存量 run 不迁移，跑完为止（派发即锁定）。
-- **候选模型**：交互式复选框列表，候选来自 `llm` 的实时模型目录（按 provider 分组）。勾选即加入池，已勾选项右侧可单独设 `maxConcurrent`。
+- **候选模型**：交互式复选框列表，候选来自 `llm` 的实时模型目录（按 provider 分组）。勾选即加入池，已勾选项右侧可单独设权重、同级组与 `maxConcurrent`；同级组默认 0（独占一组），只在 `tier-balanced` 下可编辑。
 
 改动后点「保存」写回 `cordis.patch.yml`。全部占满时回退父会话路由。
 

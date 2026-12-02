@@ -154,8 +154,12 @@ test("discard 回滚 assignment 与占用", () => {
   assert.equal(pool.assignmentOf("child-a"), undefined);
 });
 
-test("策略名必须是受支持的三种之一", () => {
-  assert.deepEqual(STRATEGIES, ["least-recently-used", "fewest-active", "strict-priority"]);
+test("策略名必须是受支持的四者之一", () => {
+  // 新策略只能追加在末尾，存量枚举的相对顺序不能动（配置里写的是英文值）。
+  assert.deepEqual(
+    STRATEGIES,
+    ["least-recently-used", "fewest-active", "strict-priority", "tier-balanced"],
+  );
 });
 
 test("fewest-active 比例：weight 8:2 稳态占用趋近 80%:20%", () => {
