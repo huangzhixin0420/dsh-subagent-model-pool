@@ -17,6 +17,17 @@
   // 下拉要显示真正生效的值，不能拿 STRATEGIES[0] 顶替。
   var DEFAULT_STRATEGY = "fewest-active";
   var DEFAULT_MAX_CONCURRENT = 3;
+  // Host 侧「模型输入变化」的转发事件：任一发生都可能改动模型目录。
+  // 这五个键都在 dsh-api-remotes 的转发白名单里（src/remote-events.ts），
+  // 与内置 dsh-client-ui-model-selection / dsh-client-ui-settings-subagent
+  // 订阅的清单一致。
+  var CATALOG_EVENTS = [
+    "llm/models-updated",
+    "llm/adapters-updated",
+    "settings/document-updated",
+    "credentials/record-updated",
+    "credentials/reference-updated"
+  ];
 
   window.__ModuleLoader__.load({
     id: "dsh-subagent-model-pool",
@@ -204,6 +215,10 @@
         this.catalogGroups = [];
         this.catalogStatus = "idle";
         this.catalogFailure = undefined;
+        // 目录请求的单调递增代号：连发时用它丢弃旧响应（见 loadCatalog）。
+        this.catalogGeneration = 0;
+        // 事件订阅的摘除函数：dispose 时逐条摘干净。
+        this.catalogDisposers = [];
         this.draft = undefined;      // 草稿池；undefined 表示未改动
         this.saving = false;
         this.failed = false;
@@ -213,10 +228,12 @@
         this.actions = this.form.actions();
         this.store = this.form.bind(function () { return self.projection(); });
         this.unsubscribe = scope.subscribe(function () {
-          if (self.catalogStatus === "idle") self.loadCatalog();
+          if (self.catalogStatus === "idle") self.loadCatalog(false);
           self.store.set(self.projection());
         });
-        if (this.catalogStatus === "idle") this.loadCatalog();
+        // 先挂事件订阅再拉首次目录：中间这段时间的 Host 变化不会漏掉。
+        this.subscribeCatalog();
+        if (this.catalogStatus === "idle") this.loadCatalog(false);
       }
 
       /** 当前生效的池配置（来自 Host）。 */
@@ -262,6 +279,10 @@
           groups: buildGroups(this.catalogGroups, pools),
           catalogStatus: this.catalogStatus,
           catalogFailure: this.catalogFailure,
+          // 只在「首屏从未拿到过目录」时显示 loading；刷新期间保留旧列表。
+          // 判定用 catalogGroups 而非 groups.length：已配置的候选会先生成
+          // stale 分组，用 groups.length 会让首屏误显示旧配置而不是加载中。
+          catalogPending: this.catalogStatus === "loading" && this.catalogGroups.length === 0,
           poolCount: pools.length,
           // 汇总面板的文字
           summary: pools.length === 0
@@ -270,10 +291,23 @@
         };
       };
 
-      /** 载入实时模型目录。 */
-      ModelPoolController.prototype.loadCatalog = function () {
+      /**
+       * 载入/刷新实时模型目录。
+       *
+       * 事件推送、连接换代与手动「重试」共用这一条路径。每次调用都递增
+       * generation：连发时会有多个请求同时在飞，旧响应后到会覆盖新目录，
+       * 所以响应回来先比对 generation，不一致直接丢弃（不写任何状态）。
+       * @param {boolean} clear - 是否先清空旧目录（仅连接换代用；草稿不受影响）。
+       */
+      ModelPoolController.prototype.loadCatalog = function (clear) {
         var self = this;
-        if (this.catalogStatus === "loading") return;
+        this.catalogGeneration += 1;
+        var generation = this.catalogGeneration;
+        // 连接换代后旧 Host 的目录不能再显示；普通刷新保留上一份，列表不闪空。
+        if (clear === true) {
+          this.catalogGroups = [];
+          this.catalogFailure = undefined;
+        }
         // ctx.remote 是 cordis 服务代理，未 inject 时读属性会直接抛，必须先兜住。
         var remote;
         try {
@@ -289,23 +323,69 @@
         }
         this.catalogStatus = "loading";
         this.store.set(this.projection());
+        // 只有最新一代的响应才允许写状态，旧响应一律丢弃。
+        function settle(write) {
+          if (generation !== self.catalogGeneration) return;
+          write();
+          self.store.set(self.projection());
+        }
         Promise.resolve(remote.session.modelCatalog()).then(function (response) {
-          if (response && response.ok && response.value) {
-            self.catalogGroups = response.value.groups || [];
-            self.catalogStatus = "ready";
-            self.catalogFailure = (response.value.failures || []).length > 0
-              ? "部分 provider 读取失败：" + response.value.failures.map(function (f) { return f.name || f.id; }).join("、")
-              : undefined;
-          } else {
+          settle(function () {
+            if (response && response.ok && response.value) {
+              self.catalogGroups = response.value.groups || [];
+              self.catalogStatus = "ready";
+              self.catalogFailure = (response.value.failures || []).length > 0
+                ? "部分 provider 读取失败：" + response.value.failures.map(function (f) { return f.name || f.id; }).join("、")
+                : undefined;
+            } else {
+              // 刷新失败保留旧目录，只写状态与原因，用户可手动重试。
+              self.catalogStatus = "error";
+              self.catalogFailure = "读取模型目录失败。";
+            }
+          });
+        }, function () {
+          settle(function () {
             self.catalogStatus = "error";
             self.catalogFailure = "读取模型目录失败。";
-          }
-          self.store.set(self.projection());
-        }, function () {
-          self.catalogStatus = "error";
-          self.catalogFailure = "读取模型目录失败。";
-          self.store.set(self.projection());
+          });
         });
+      };
+
+      /**
+       * 订阅 Host 侧的模型输入变化事件，全部触发同一次目录刷新。
+       *
+       * `ctx.remote.$on` 在无转发能力的环境会抛
+       * `client api: forwarded events require interactions=answer`，
+       * 所以逐条包 try/catch：订阅不可用时退化为「只有手动重试」，
+       * 绝不能让设置页构造失败。
+       */
+      ModelPoolController.prototype.subscribeCatalog = function () {
+        var self = this;
+        function bindRemote(event) {
+          return function () {
+            return self.ctx.remote.$on(event, function () { self.loadCatalog(false); });
+          };
+        }
+        for (var i = 0; i < CATALOG_EVENTS.length; i++) {
+          this.listenCatalog(bindRemote(CATALOG_EVENTS[i]));
+        }
+        // 连接换代（Host 重启/重连）：旧目录已失效，清空缓存后重拉。
+        this.listenCatalog(function () {
+          return self.ctx.on("connection/reset", function () { self.loadCatalog(true); });
+        });
+      };
+
+      /**
+       * 挂一条订阅并把摘除函数收进 catalogDisposers；订阅不可用时静默跳过。
+       * @param {function(): function} register - 执行订阅，返回 disposer。
+       */
+      ModelPoolController.prototype.listenCatalog = function (register) {
+        try {
+          var off = register();
+          if (typeof off === "function") this.catalogDisposers.push(off);
+        } catch (error) {
+          // 静默降级：手动「重试」仍然可用。
+        }
       };
 
       /** 确保草稿存在（基于当前生效值）。 */
@@ -480,13 +560,25 @@
           setLimit: function (key, value) { self.setLimit(key, value); },
           setWeight: function (key, value) { self.setWeight(key, value); },
           setPeerGroup: function (key, value) { self.setPeerGroup(key, value); },
-          retryCatalog: function () { self.catalogStatus = "idle"; self.loadCatalog(); },
+          retryCatalog: function () { self.loadCatalog(false); },
           save: function () { self.save(); },
           discard: function () { self.discard(); }
         });
       };
 
       ModelPoolController.prototype.dispose = function () {
+        // 递增 generation：销毁后在飞的目录响应一律丢弃，不再回写 store。
+        this.catalogGeneration += 1;
+        var disposers = this.catalogDisposers;
+        this.catalogDisposers = [];
+        // 逐条兜住：某条订阅摘除失败不该阻断后面的清理。
+        for (var i = 0; i < disposers.length; i++) {
+          try {
+            disposers[i]();
+          } catch (error) {
+            // 订阅已失效或重复摘除，忽略。
+          }
+        }
         if (this.unsubscribe) this.unsubscribe();
         this.form.dispose();
       };
@@ -617,7 +709,9 @@
           : "仅同级均衡策略使用同级组";
 
         var listChildren = [];
-        if (state.catalogStatus === "loading") {
+        // 刷新期间保留上一份目录（groups 非空就不显示 loading），
+        // 只有首屏还没拿到过任何目录时才提示，避免列表闪空。
+        if (state.catalogPending === true) {
           listChildren.push(jsx("p", { className: "smp-empty", children: "正在读取模型目录…" }, "loading"));
         } else if (state.groups.length === 0) {
           listChildren.push(jsx("p", {
@@ -1877,6 +1971,8 @@
         PANEL_ID: PANEL_ID,
         STATS_ROUTE: STATS_ROUTE,
         MODES: MODES,
+        CATALOG_EVENTS: CATALOG_EVENTS,
+        ModelPoolController: ModelPoolController,
         normalizePools: normalizePools,
         buildGroups: buildGroups,
         inputEditability: inputEditability,
