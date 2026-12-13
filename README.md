@@ -196,6 +196,7 @@ launchctl kickstart -k gui/$(id -u)/com.leo.dsh-web
 - **数组字段不要走 `SettingsFormModel` 的标量 field**。它的 field 工厂只表达标量，`format` 把数组序列化成字符串后，回读时类型已经丢了。正确做法是本地草稿 + `scope.mutate([{op:"set", path:["pools"], value}])` 直接写，参照内置 `dsh-client-ui-settings-subagent` 的模型多选卡。
 - `actions()` 只暴露 `edit` / `resetField` / `discard`，**没有读取待提交队列的入口**。所以标量（策略）交给 `form.save()`，数组（池）由控制器自己 `scope.mutate`，两者分开提交。
 - `exports.inject` 必须包含 `remote` 和 `remote.session`，否则读 `ctx.remote.session.modelCatalog()` 会抛 `cannot get property "remote" without inject`，**整个客户端条目 boot 失败**（页面显示 `1 entry did not activate`）。
+- 0.3.0 把模型目录 RPC 挪到 `models/catalog`（`ctx.remote.models.catalog()`）。`remote.models` 是 0.3.0 才有的服务，**不能写进 inject**（0.2.2 上缺失会让 fiber 永久 PENDING）；客户端用 `ctx.get("remote.models")` 探测后回退旧路径，见 `resolveModelCatalog`。
 - 模型目录里已不存在的候选仍要渲染（标记「已下线」），否则用户既看不到也删不掉它。
 - 候选键用 `JSON.stringify([provider, model])` 而不是 `${provider}\0${model}`：后者在任一侧自带分隔符时会碰撞。
 - 配置热更新：volatile 引用的写入无法订阅，所以在每次 `agent/created` 前比对配置指纹（`signatureOf`），变了就整体换池。设置页改完**无需重启**。

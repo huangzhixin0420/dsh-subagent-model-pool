@@ -79,7 +79,18 @@ function makeHarness(options = {}) {
     set: () => Promise.resolve(),
   };
 
+  // 0.3.0 形状：`remote.models` 是独立 cordis 服务（名字带点），经 ctx.get 取；
+  // 此时 remote.session 仍在（selectModel 等），但没有 modelCatalog 方法。
+  const modelsCalls = [];
+  const modelsService = options.models === true
+    ? {
+      catalog: () => new Promise((resolve, reject) => {
+        modelsCalls.push({ resolve, reject });
+      }),
+    }
+    : undefined;
   const ctx = {
+    get: (name) => (name === "remote.models" ? modelsService : undefined),
     remote: {
       session: {
         // 每次调用都留一个待决 promise，由测试决定响应顺序。
@@ -112,7 +123,7 @@ function makeHarness(options = {}) {
     }
   }
 
-  return { scope, ctx, requests, listeners, emit };
+  return { scope, ctx, requests, modelsCalls, listeners, emit };
 }
 
 /** 轮转一次事件循环，让已决的 promise 回调先跑完。 */
@@ -144,6 +155,31 @@ const CATALOG_EVENTS = [
   "credentials/record-updated",
   "credentials/reference-updated",
 ];
+
+test("0.3.0：优先走 remote.models.catalog（models/catalog RPC）", async () => {
+  const { ModelPoolController } = loadTestExports();
+  const h = makeHarness({ models: true });
+  const controller = new ModelPoolController(h.scope, h.ctx);
+  h.modelsCalls[0].resolve({
+    ok: true,
+    value: { groups: [{ id: "p", name: "P", models: [{ id: "m-030", name: "M" }] }], failures: [] },
+  });
+  await flush();
+  assert.equal(h.modelsCalls.length, 1, "0.3.0 上应调 remote.models.catalog");
+  assert.equal(h.requests.length, 0, "0.3.0 上不应再调 remote.session.modelCatalog");
+  assert.equal(controller.catalogStatus, "ready");
+  assert.equal(controller.catalogGroups[0].models[0].id, "m-030");
+  controller.dispose();
+});
+
+test("0.2.2：remote.models 缺失时退回 remote.session.modelCatalog", () => {
+  const { ModelPoolController } = loadTestExports();
+  const h = makeHarness();
+  const controller = new ModelPoolController(h.scope, h.ctx);
+  assert.equal(h.modelsCalls.length, 0);
+  assert.equal(h.requests.length, 1, "0.2.2 上应走 remote.session.modelCatalog");
+  controller.dispose();
+});
 
 test("订阅生效：llm/models-updated 触发重新拉取模型目录", () => {
   const { ModelPoolController } = loadTestExports();
