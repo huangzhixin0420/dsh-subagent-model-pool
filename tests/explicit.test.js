@@ -13,6 +13,30 @@ test("纯继承调用不创建 agentOptions，也不打标", () => {
   assert.equal(spec.request.agentOptions, undefined);
 });
 
+
+test("DSH 0.3.0 顶层 agentOptions 保留显式路由且不修改原参数", () => {
+  const spec = {
+    provider: "spawn",
+    agentOptions: { provider: "c2a", model: "opencode-go" },
+  };
+  const stamped = stampExplicitRoute(spec);
+  assert.notEqual(stamped, spec);
+  assert.equal(stamped.agentOptions[EXPLICIT_OPTION_KEY], true);
+  assert.equal(spec.agentOptions[EXPLICIT_OPTION_KEY], undefined);
+  const resolved = { provider: "c2a", model: "subagent", ...stamped.agentOptions };
+  assert.equal(hasExplicitRoute({ options: resolved }), true);
+  assert.equal(resolved.model, "opencode-go");
+});
+
+test("顶层与旧嵌套参数同时存在时两处都打标", () => {
+  const stamped = stampExplicitRoute({
+    agentOptions: { provider: "c2a", model: "opencode-go" },
+    request: { agentOptions: { provider: "c2a", model: "chosen" } },
+  });
+  assert.equal(stamped.agentOptions[EXPLICIT_OPTION_KEY], true);
+  assert.equal(stamped.request.agentOptions[EXPLICIT_OPTION_KEY], true);
+});
+
 test("显式同路由在合并后仍可识别", () => {
   const parent = { provider: "c2a", model: "Intelligence" };
   const spec = {
@@ -43,17 +67,21 @@ test("内部标记不会通过父代理的已知路由字段遗传给孙代理",
   assert.equal(hasExplicitRoute({ options: grandchild }), false);
 });
 
-test("startActivation 包装覆盖工具与 workflow 共用的调用边界", async () => {
+test("startActivation 包装覆盖当前顶层与旧嵌套调用边界", async () => {
   class Subagents {
     async startActivation(spec) { return spec; }
   }
   const service = new Subagents();
   const restore = patchStartActivation(service);
   assert.equal(typeof restore, "function");
-  const result = await service.startActivation({
+  const direct = await service.startActivation({
+    agentOptions: { provider: "c2a", model: "opencode-go" },
+  });
+  assert.equal(direct.agentOptions[EXPLICIT_OPTION_KEY], true);
+  const nested = await service.startActivation({
     request: { agentOptions: { provider: "c2a", model: "chosen" } },
   });
-  assert.equal(result.request.agentOptions[EXPLICIT_OPTION_KEY], true);
+  assert.equal(nested.request.agentOptions[EXPLICIT_OPTION_KEY], true);
   restore();
   restore();
   assert.equal(Object.hasOwn(service, "startActivation"), false);
